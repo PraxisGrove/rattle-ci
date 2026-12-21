@@ -96,7 +96,11 @@ runs:
           printf '#!/bin/sh\nexit 0\n' > "$PARENT_DIR/rattle/rattle/build/rattle"
           chmod +x "$PARENT_DIR/rattle/rattle/build/rattle"
         fi
-        USE_BAZEL_VERSION=9.3.1 bazelisk build --nobuild //...
+        if [ "${{ inputs.mode }}" = "stdx" ]; then
+          USE_BAZEL_VERSION=9.3.1 bazelisk build --nobuild //:*
+        else
+          USE_BAZEL_VERSION=9.3.1 bazelisk build --nobuild //...
+        fi
 
     - name: Compile Rattle Dialect DAG (-D warnings) & Run Test Suite
       shell: bash
