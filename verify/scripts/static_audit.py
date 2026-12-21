@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Static structure, Rattle target attribute, SPDX, and naming hygiene audit."""
 
+from __future__ import annotations
+
 import os
 import re
 import sys

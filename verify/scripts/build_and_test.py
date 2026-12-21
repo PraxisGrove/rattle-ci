@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Transitive Rattle crate dependency resolver, strict `-D warnings` compiler, and test runner."""
 
+from __future__ import annotations
+
 import os
 import re
 import shutil

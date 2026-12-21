@@ -6,7 +6,6 @@ on:
     paths:
       - ".github/workflows/toolchain.yml"
       - "formal/**"
-      - "verify/**"
   workflow_dispatch:
 
 permissions:
