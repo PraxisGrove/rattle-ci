@@ -1,0 +1,14 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Self-test formal verification module for rattle-ci (`antt` + `antt-core --kernel both`).
+from std.Nat use add-le-add, add-sub_of_le, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+-- Conservation lemma: for any bounded consumption `used <= locked`, `used + (locked - used) == locked`.
+pub bounded_conservation : {used locked : ℕ} → used ≤ locked → used + (locked - used) ≡ locked
+bounded_conservation h = add-sub_of_le h
+
+-- Two-component conservation lemma: `(a1 + a2) + ((l1 + l2) - (a1 + a2)) == l1 + l2`.
+pub split_conservation :
+    {a1 l1 a2 l2 : ℕ} → a1 ≤ l1 → a2 ≤ l2 → (a1 + a2) + ((l1 + l2) - (a1 + a2)) ≡ l1 + l2
+split_conservation h1 h2 = add-sub_of_le (add-le-add h1 h2)

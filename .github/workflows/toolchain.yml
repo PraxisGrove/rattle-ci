@@ -1,0 +1,81 @@
+name: Build & Publish AnTT Formal Verifier
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/toolchain.yml"
+      - "formal/**"
+      - "verify/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-antt-toolchain:
+    name: Build AnTT Fast & Aeneas-Proved Kernels (x86_64-linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rattle-ci
+        uses: actions/checkout@v4
+
+      - name: Sparse-checkout anthropics/rattle (antt)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/rattle.git /tmp/upstream-rattle
+          cd /tmp/upstream-rattle
+          git sparse-checkout set antt
+
+      - name: Build antt and antt-core
+        working-directory: /tmp/upstream-rattle/antt
+        env:
+          RUSTFLAGS: "-Clink-arg=-Wl,--build-id=sha1"
+        run: |
+          cargo build --release \
+            --config 'profile.release.lto=false' \
+            --config 'profile.release.codegen-units=16' \
+            -p antt -p antt-core
+
+      - name: Package antt, antt-core, std library, and pre-verified std cache
+        run: |
+          set -euo pipefail
+          STAGE="/tmp/antt-dist"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/std-cache"
+          cp /tmp/upstream-rattle/antt/target/release/antt "$STAGE/bin/antt"
+          cp /tmp/upstream-rattle/antt/target/release/antt-core "$STAGE/bin/antt-core"
+          chmod +x "$STAGE/bin/antt" "$STAGE/bin/antt-core"
+          cp -rL /tmp/upstream-rattle/antt/lib "$STAGE/antt-std"
+
+          # Pre-elaborate std and verify all core proof terms through BOTH fast and Aeneas-proved kernels
+          ANTT_CACHE_DIR="$STAGE/std-cache" TERM=dumb "$STAGE/bin/antt" check "$STAGE/antt-std"
+          "$STAGE/bin/antt-core" --kernel both --hashes "$STAGE/std-cache" > "$STAGE/std-hashes.txt"
+          head -n 20 "$STAGE/std-hashes.txt"
+
+          # Verify rattle-ci's own formal theorems from --no-cache AND via antt-core --kernel both
+          ln -sfn "$STAGE/antt-std" .antt-std
+          TERM=dumb "$STAGE/bin/antt" check --no-cache formal
+          WORK_CACHE="$(mktemp -d)"
+          cp -a "$STAGE/std-cache/." "$WORK_CACHE/"
+          ANTT_CACHE_DIR="$WORK_CACHE" TERM=dumb "$STAGE/bin/antt" check formal
+          "$STAGE/bin/antt-core" --kernel both --hashes "$WORK_CACHE" | tail -n 10
+
+          tar -C "$STAGE" -czf /tmp/antt-x86_64-linux.tar.gz bin antt-std std-cache std-hashes.txt
+          (cd /tmp && sha256sum antt-x86_64-linux.tar.gz > antt-x86_64-linux.tar.gz.sha256)
+
+      - name: Publish antt-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view antt-latest >/dev/null 2>&1; then
+            gh release create antt-latest \
+              /tmp/antt-x86_64-linux.tar.gz \
+              /tmp/antt-x86_64-linux.tar.gz.sha256 \
+              --title "AnTT Formal Proof Checker & Aeneas-Proved Kernel (x86_64-linux)" \
+              --notes "Prebuilt x86_64-linux AnTT elaborator, fast cubical kernel, Aeneas-verified slow kernel (antt-core), and kernel-verified std library cache from anthropics/rattle."
+          else
+            gh release upload antt-latest \
+              /tmp/antt-x86_64-linux.tar.gz \
+              /tmp/antt-x86_64-linux.tar.gz.sha256 \
+              --clobber
+          fi

@@ -1,0 +1,110 @@
+name: "Rattle CI & AnTT Formal Verification"
+description: "Runs static/target hygiene checks, AnTT fast & Aeneas-proved formal verification, Bazel 9.3.1 Rattle graph analysis, and strict dialect unit tests."
+inputs:
+  mode:
+    description: "Verification mode: crate | stdx | workspace"
+    required: false
+    default: "crate"
+  forbid_pattern:
+    description: "Case-insensitive regex forbidden in repository files"
+    required: false
+    default: ""
+  formal_dir:
+    description: "Directory containing antt-project.json and src/Lib.antt"
+    required: false
+    default: "formal"
+  no_cache_antt:
+    description: "Also run cache-free `antt check --no-cache` from raw std source"
+    required: false
+    default: "false"
+  run_bazel_graph:
+    description: "Run Bazel 9.3.1 Bzlmod & @rattle//bazel:rules.bzl target graph analysis"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Static Structure, Rattle Target & Hygiene Audit
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORBID_PATTERN: ${{ inputs.forbid_pattern }}
+        INPUT_FORMAL_DIR: ${{ inputs.formal_dir }}
+      run: |
+        python3 "${{ github.action_path }}/scripts/static_audit.py"
+
+    - name: Install AnTT Fast & Aeneas-Proved Proof Checkers
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEST="/tmp/rattle-antt-toolchain"
+        rm -rf "$DEST"
+        mkdir -p "$DEST"
+        REL_BASE="https://github.com/PraxisGrove/rattle-ci/releases/download/antt-latest"
+        if curl -fsSL "$REL_BASE/antt-x86_64-linux.tar.gz" -o /tmp/antt-x86_64-linux.tar.gz && \
+           curl -fsSL "$REL_BASE/antt-x86_64-linux.tar.gz.sha256" -o /tmp/antt-x86_64-linux.tar.gz.sha256; then
+          (cd /tmp && sha256sum -c antt-x86_64-linux.tar.gz.sha256)
+          tar -C "$DEST" -xzf /tmp/antt-x86_64-linux.tar.gz
+        else
+          echo "Prebuilt antt release not yet published; building antt & antt-core from anthropics/rattle..."
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/rattle.git /tmp/rattle-src
+          (cd /tmp/rattle-src && git sparse-checkout set antt)
+          (cd /tmp/rattle-src/antt && RUSTFLAGS="-Clink-arg=-Wl,--build-id=sha1" cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p antt -p antt-core)
+          mkdir -p "$DEST/bin" "$DEST/std-cache"
+          cp /tmp/rattle-src/antt/target/release/antt "$DEST/bin/antt"
+          cp /tmp/rattle-src/antt/target/release/antt-core "$DEST/bin/antt-core"
+          cp -rL /tmp/rattle-src/antt/lib "$DEST/antt-std"
+          ANTT_CACHE_DIR="$DEST/std-cache" TERM=dumb "$DEST/bin/antt" check "$DEST/antt-std"
+        fi
+
+    - name: Mechanized Formal Verification (AnTT + Aeneas-Proved Kernel)
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEST="/tmp/rattle-antt-toolchain"
+        FORMAL="${{ inputs.formal_dir }}"
+        STD_LINK="$(dirname "$FORMAL")/.antt-std"
+        ln -sfn "$DEST/antt-std" "$STD_LINK"
+
+        if [ "${{ inputs.no_cache_antt }}" = "true" ]; then
+          echo "[antt] Running full cache-free elaboration (--no-cache)..."
+          TERM=dumb "$DEST/bin/antt" check --no-cache "$FORMAL"
+        fi
+
+        WORK_CACHE="$(mktemp -d)"
+        cp -a "$DEST/std-cache/." "$WORK_CACHE/"
+        echo "[antt] Checking formal specifications & proofs in $FORMAL..."
+        ANTT_CACHE_DIR="$WORK_CACHE" TERM=dumb "$DEST/bin/antt" check "$FORMAL"
+
+        echo "[antt-core] Re-verifying all core proof terms through BOTH fast and Aeneas-proved kernels..."
+        "$DEST/bin/antt-core" --kernel both --hashes "$WORK_CACHE" | tail -n 15
+        rm -rf "$WORK_CACHE" "$STD_LINK"
+
+    - name: Bazel 9.3.1 & @rattle//bazel:rules.bzl Graph Verification
+      if: ${{ inputs.run_bazel_graph == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        PARENT_DIR="$(dirname "$GITHUB_WORKSPACE")"
+        if [ ! -d "$PARENT_DIR/rattle" ]; then
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$PARENT_DIR/rattle"
+          (cd "$PARENT_DIR/rattle" && git sparse-checkout set rattle antt x86-model)
+        fi
+        mkdir -p "$PARENT_DIR/rattle/rattle/build"
+        if [ ! -f "$PARENT_DIR/rattle/rattle/build/rattle" ]; then
+          printf '#!/bin/sh\nexit 0\n' > "$PARENT_DIR/rattle/rattle/build/rattle"
+          chmod +x "$PARENT_DIR/rattle/rattle/build/rattle"
+        fi
+        USE_BAZEL_VERSION=9.3.1 bazelisk build --nobuild //...
+
+    - name: Compile Rattle Dialect DAG (-D warnings) & Run Test Suite
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+      run: |
+        if ! rustc --version | grep -qE '1\.(8[5-9]|9[0-9])|202[5-9]'; then
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+        fi
+        python3 "${{ github.action_path }}/scripts/build_and_test.py"
