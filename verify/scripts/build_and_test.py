@@ -19,8 +19,128 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
         sys.exit(res.returncode)
 
 
+RATTLE_LINUX_STD_SHIM = """
+#[allow(dead_code)]
+mod linux {
+    #[cfg(target_os = "linux")]
+    mod ffi {
+        unsafe extern "C" {
+            pub(super) fn __errno_location() -> *mut i32;
+            pub(super) fn clock_gettime(clk_id: i32, tp: *mut u8) -> i32;
+            pub(super) fn epoll_create1(flags: i32) -> i32;
+            pub(super) fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *const u8) -> i32;
+            pub(super) fn epoll_wait(epfd: i32, events: *mut u8, maxevents: i32, timeout: i32) -> i32;
+            pub(super) fn getrandom(buf: *mut u8, buflen: usize, flags: u32) -> isize;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn neg_errno() -> isize {
+        -(unsafe { *ffi::__errno_location() } as isize)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clock_gettime(clk_id: u32, ts: &mut [u8; 16]) -> isize {
+        let rc = unsafe { ffi::clock_gettime(clk_id as i32, ts.as_mut_ptr()) };
+        if rc < 0 { neg_errno() } else { 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn clock_gettime(_clk_id: u32, ts: &mut [u8; 16]) -> isize {
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        ts[0..8].copy_from_slice(&(dur.as_secs() as i64).to_le_bytes());
+        ts[8..16].copy_from_slice(&(dur.subsec_nanos() as i64).to_le_bytes());
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn epoll_create1(flags: u32) -> isize {
+        let rc = unsafe { ffi::epoll_create1(flags as i32) };
+        if rc < 0 { neg_errno() } else { rc as isize }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn epoll_create1(_flags: u32) -> isize {
+        3
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn epoll_ctl_add(epfd: u32, op: u32, fd: u32, ev: Option<&[u8; 12]>) -> isize {
+        let ptr = ev.map_or(std::ptr::null(), |b| b.as_ptr());
+        let rc = unsafe { ffi::epoll_ctl(epfd as i32, op as i32, fd as i32, ptr) };
+        if rc < 0 { neg_errno() } else { 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn epoll_ctl_add(_epfd: u32, _op: u32, _fd: u32, _ev: Option<&[u8; 12]>) -> isize {
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn epoll_ctl_mod(epfd: u32, op: u32, fd: u32, ev: Option<&[u8; 12]>) -> isize {
+        let ptr = ev.map_or(std::ptr::null(), |b| b.as_ptr());
+        let rc = unsafe { ffi::epoll_ctl(epfd as i32, op as i32, fd as i32, ptr) };
+        if rc < 0 { neg_errno() } else { 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn epoll_ctl_mod(_epfd: u32, _op: u32, _fd: u32, _ev: Option<&[u8; 12]>) -> isize {
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn epoll_ctl_del(epfd: u32, op: u32, fd: u32) -> isize {
+        let rc = unsafe { ffi::epoll_ctl(epfd as i32, op as i32, fd as i32, std::ptr::null()) };
+        if rc < 0 { neg_errno() } else { 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn epoll_ctl_del(_epfd: u32, _op: u32, _fd: u32) -> isize {
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn epoll_wait(epfd: u32, buf: &mut [u8], max_events: u32, timeout_ms: u32) -> isize {
+        let rc = unsafe {
+            ffi::epoll_wait(epfd as i32, buf.as_mut_ptr(), max_events as i32, timeout_ms as i32)
+        };
+        if rc < 0 { neg_errno() } else { rc as isize }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn epoll_wait(_epfd: u32, _buf: &mut [u8], _max_events: u32, timeout_ms: u32) -> isize {
+        if timeout_ms > 0 && timeout_ms < 50 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn getrandom(dst: &mut [u8], flags: u32) -> isize {
+        let rc = unsafe { ffi::getrandom(dst.as_mut_ptr(), dst.len(), flags) };
+        if rc < 0 { neg_errno() } else { rc }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn getrandom(dst: &mut [u8], _flags: u32) -> isize {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if let Ok(n) = f.read(dst) {
+                return n as isize;
+            }
+        }
+        -5
+    }
+}
+"""
+
+
 def strip_rattle_to_rust(src_text: str) -> str:
     # 1. Remove Rattle-only crate/item attributes (#![targets(...)], #![dialect(...)], #![total], #[total])
+    #    and lower Rattle's `std::os::linux` syscall module to libc FFI when compiling via `rustc`.
     lines = []
     for line in src_text.splitlines():
         s = line.strip()
@@ -31,6 +151,8 @@ def strip_rattle_to_rust(src_text: str) -> str:
             or s == "#[total]"
         ):
             lines.append("")
+        elif s == "use std::os::linux;":
+            lines.append(RATTLE_LINUX_STD_SHIM)
         else:
             lines.append(line)
     text = "\n".join(lines) + "\n"
