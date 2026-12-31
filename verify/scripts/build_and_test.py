@@ -254,10 +254,10 @@ class CrateResolver:
         dest = self.src_cache / mod_name
         if dest.is_dir():
             return dest
-        if git_hint is not None:
-            remote, commit = git_hint
-        elif mod_name in self.root_git:
+        if mod_name in self.root_git:
             remote, commit = self.root_git[mod_name]
+        elif git_hint is not None:
+            remote, commit = git_hint
         else:
             pkg_dash = mod_name.replace("_", "-")
             remote = f"https://github.com/PraxisGrove/{pkg_dash}.git"
